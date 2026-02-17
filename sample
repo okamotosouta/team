@@ -1,0 +1,393 @@
+package moneyproject;
+
+import java.awt.BorderLayout;
+import java.awt.FlowLayout;
+import java.awt.Frame;
+import java.awt.GridLayout;
+import java.awt.event.ActionEvent;
+import java.awt.event.ActionListener;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.text.DecimalFormat;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+
+import javax.swing.AbstractAction;
+import javax.swing.JButton;
+import javax.swing.JComponent;
+import javax.swing.JDialog;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTable;
+import javax.swing.JTextField;
+import javax.swing.KeyStroke;
+import javax.swing.ListSelectionModel;
+import javax.swing.SwingUtilities;
+import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.table.DefaultTableModel;
+import javax.swing.table.TableRowSorter;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.reflect.TypeToken;
+
+public class Kakeibo {
+
+    // 保存先：プロジェクト直下の data.json（配列1本方式）
+    private static final Path DATA_PATH = Path.of("data.json");//実行時のカレントディレクトリ直下に data.json を作成します（＝「プロジェクト直下」を想定）
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Type LIST_TYPE = new TypeToken<List<Entry>>() {}.getType();
+
+    // 1件分
+    static class Entry {
+        String date;     // 例: 2026-02-16（YYYY-MM-DD）
+        String category; // 例: 食費, 給料
+        long amount;     // 収入:プラス / 支出:マイナス
+        String memo;
+
+        Entry(String date, String category, long amount, String memo) {
+            this.date = date;
+            this.category = category;
+            this.amount = amount;
+            this.memo = memo;
+        }
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(Kakeibo::createAndShowUI);
+    }
+
+    private static void createAndShowUI() {
+        // メインウィンドウ
+        JFrame frame = new JFrame("家計簿アプリ - 入力画面");
+        frame.setSize(460, 320);
+        frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        // 7行×2列（最後の行に「一覧を見る」ボタン＋ダミー）
+        frame.setLayout(new GridLayout(7, 2, 5, 7));
+
+        // ラベルと入力欄
+        JLabel dateLabel = new JLabel("日付 (YYYY-MM-DD):");
+        JTextField dateField = new JTextField(LocalDate.now().toString());
+
+        JLabel categoryLabel = new JLabel("カテゴリ:");
+        JTextField categoryField = new JTextField();
+
+        JLabel amountLabel = new JLabel("金額（半角整数）:");
+        JTextField amountField = new JTextField();
+
+        JLabel memoLabel = new JLabel("メモ:");
+        JTextField memoField = new JTextField();
+
+        // ボタン
+        JButton incomeButton = new JButton("収入として追加");
+        JButton expenseButton = new JButton("支出として追加");
+        JButton listButton   = new JButton("一覧を見る");
+
+        // 画面に追加
+        frame.add(dateLabel);     frame.add(dateField);
+        frame.add(categoryLabel); frame.add(categoryField);
+        frame.add(amountLabel);   frame.add(amountField);
+        frame.add(memoLabel);     frame.add(memoField);
+        frame.add(incomeButton);  frame.add(expenseButton);
+        // 最下段：一覧ボタン＋空きセル
+        frame.add(listButton);    frame.add(new JLabel());
+
+        // イベント
+        incomeButton.addActionListener(saveAction(dateField, categoryField, amountField, memoField, true));
+        expenseButton.addActionListener(saveAction(dateField, categoryField, amountField, memoField, false));
+        listButton.addActionListener(e -> new ListDialog(frame).setVisible(true));
+
+        frame.setLocationRelativeTo(null);
+        frame.setVisible(true);
+    }
+
+    private static ActionListener saveAction(JTextField dateField,
+                                             JTextField categoryField,
+                                             JTextField amountField,
+                                             JTextField memoField,
+                                             boolean isIncome) {
+        return e -> {
+            try {
+                // 入力値チェック
+                String date = must(dateField.getText(), "日付を入力してください。").trim();
+                LocalDate.parse(date); // 形式チェック（YYYY-MM-DD）
+
+                String category = must(categoryField.getText(), "カテゴリを入力してください。").trim();
+
+                long rawAmount = parseAmount(must(amountField.getText(), "金額を入力してください。"));
+                long amount = isIncome ? Math.abs(rawAmount) : -Math.abs(rawAmount);
+
+                String memo = (memoField.getText() == null) ? "" : memoField.getText().trim();
+
+                // 既存読み込み（旧形式があれば取り込み）
+                List<Entry> entries = readAllWithMigration();
+
+                // 追記 & 保存
+                entries.add(new Entry(date, category, amount, memo));
+                writeAll(entries);
+
+                JOptionPane.showMessageDialog(null,
+                        "保存しました。\n" + DATA_PATH.toAbsolutePath(),
+                        "成功", JOptionPane.INFORMATION_MESSAGE);
+
+                // 金額・メモをクリア（カテゴリと日付は維持）
+                amountField.setText("");
+                memoField.setText("");
+
+            } catch (DateTimeParseException ex) {
+                showError("日付の形式が不正です（例: 2026-02-16）。");
+            } catch (NumberFormatException ex) {
+                showError("金額は半角の整数で入力してください。");
+            } catch (IllegalArgumentException ex) {
+                showError(ex.getMessage());
+            } catch (IOException ex) {
+                showError("ファイルの保存に失敗しました: " + ex.getMessage());
+            }
+        };
+    }
+
+    // === 一覧表示ダイアログ（削除機能付き） ================================
+
+    static class ListDialog extends JDialog {
+        private final DefaultTableModel model;
+        private final JTable table;
+        private final JLabel totalLabel = new JLabel("合計: 0 円");
+        private List<Entry> current = new ArrayList<>(); // 現在の一覧（モデル順と同期）
+
+        ListDialog(Frame owner) {
+            super(owner, "取引一覧", true); // モーダル
+            setSize(700, 420);
+            setLocationRelativeTo(owner);
+
+            // モデル：列型を明示（ソートのため）
+            model = new DefaultTableModel(new Object[]{"日付", "カテゴリ", "金額", "メモ"}, 0) {
+                @Override public boolean isCellEditable(int row, int column) { return false; }
+                @Override public Class<?> getColumnClass(int columnIndex) {
+                    return switch (columnIndex) {
+                        case 0,1,3 -> String.class;
+                        case 2 -> Long.class; // 金額は数値ソート
+                        default -> Object.class;
+                    };
+                }
+            };
+
+            table = new JTable(model);
+            table.setFillsViewportHeight(true);
+            table.setRowHeight(22);
+            table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+
+            // 並べ替え可
+            TableRowSorter<DefaultTableModel> sorter = new TableRowSorter<>(model);
+            sorter.setComparator(2, Comparator.naturalOrder()); // 金額（Long）
+            table.setRowSorter(sorter);
+
+            // 金額の表示整形（±記号＋3桁区切り）
+            DefaultTableCellRenderer amountRenderer = new DefaultTableCellRenderer() {
+                private final DecimalFormat df = new DecimalFormat("#,##0");
+                @Override protected void setValue(Object value) {
+                    if (value instanceof Long l) {
+                        String txt = (l >= 0 ? "+" : "") + df.format(l);
+                        setHorizontalAlignment(RIGHT);
+                        super.setValue(txt);
+                    } else {
+                        super.setValue(value);
+                    }
+                }
+            };
+            table.getColumnModel().getColumn(2).setCellRenderer(amountRenderer);
+            table.getColumnModel().getColumn(0).setPreferredWidth(110);
+            table.getColumnModel().getColumn(1).setPreferredWidth(140);
+            table.getColumnModel().getColumn(2).setPreferredWidth(95);
+            table.getColumnModel().getColumn(3).setPreferredWidth(320);
+
+            // 下部パネル（合計／再読み込み／削除／閉じる）
+            JPanel bottom = new JPanel(new BorderLayout());
+            JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+            JButton reloadBtn = new JButton("再読み込み");
+            JButton deleteBtn = new JButton("削除");
+            JButton closeBtn  = new JButton("閉じる");
+            buttons.add(reloadBtn);
+            buttons.add(deleteBtn);
+            buttons.add(closeBtn);
+            bottom.add(totalLabel, BorderLayout.WEST);
+            bottom.add(buttons, BorderLayout.EAST);
+
+            reloadBtn.addActionListener(e -> loadData());
+            deleteBtn.addActionListener(e -> deleteSelected());
+            closeBtn.addActionListener(e -> dispose());
+
+            // Deleteキーでも削除
+            table.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+                    .put(KeyStroke.getKeyStroke("DELETE"), "deleteRows");
+            table.getActionMap().put("deleteRows", new AbstractAction() {
+                @Override public void actionPerformed(ActionEvent e) { deleteSelected(); }
+            });
+
+            setLayout(new BorderLayout(8, 8));
+            add(new JScrollPane(table), BorderLayout.CENTER);
+            add(bottom, BorderLayout.SOUTH);
+
+            loadData(); // 初回表示
+        }
+
+        private void loadData() {
+            try {
+                current = readAllWithMigration();
+                // テーブル再構築
+                model.setRowCount(0);
+                long total = 0;
+                for (Entry en : current) {
+                    model.addRow(new Object[]{en.date, en.category, en.amount, en.memo});
+                    total += en.amount;
+                }
+                totalLabel.setText("合計: " + formatYen(total));
+            } catch (IOException ex) {
+                showError("一覧の読み込みに失敗しました: " + ex.getMessage());
+            }
+        }
+
+        private void deleteSelected() {
+            int[] viewRows = table.getSelectedRows();
+            if (viewRows.length == 0) {
+                showError("削除する行を選択してください。");
+                return;
+            }
+
+            // ビュー行 → モデル行に変換（並べ替え対応）
+            int[] modelRows = new int[viewRows.length];
+            for (int i = 0; i < viewRows.length; i++) {
+                modelRows[i] = table.convertRowIndexToModel(viewRows[i]);
+            }
+            // インデックスがずれないように降順で削除
+            Arrays.sort(modelRows);
+            // 確認ダイアログ
+            int res = JOptionPane.showConfirmDialog(
+                    this,
+                    modelRows.length + " 件を削除します。よろしいですか？",
+                    "確認",
+                    JOptionPane.OK_CANCEL_OPTION,
+                    JOptionPane.WARNING_MESSAGE
+            );
+            if (res != JOptionPane.OK_OPTION) return;
+
+            try {
+                // current（=保存対象）から削除
+                for (int i = modelRows.length - 1; i >= 0; i--) {
+                    int idx = modelRows[i];
+                    if (idx >= 0 && idx < current.size()) {
+                        current.remove(idx);
+                    }
+                }
+                // 保存して再読み込み
+                writeAll(current);
+                loadData();
+                JOptionPane.showMessageDialog(this, "削除しました。", "完了", JOptionPane.INFORMATION_MESSAGE);
+            } catch (IOException ex) {
+                showError("削除に失敗しました: " + ex.getMessage());
+            }
+        }
+
+        private String formatYen(long v) {
+            DecimalFormat df = new DecimalFormat("#,##0");
+            return df.format(v) + " 円";
+        }
+    }
+
+    // === 読み書き（配列1本方式＋旧形式からの移行） ==========================
+
+    private static List<Entry> readAll() throws IOException {
+        if (!Files.exists(DATA_PATH)) {
+            return new ArrayList<>();
+        }
+        try (BufferedReader br = Files.newBufferedReader(DATA_PATH, StandardCharsets.UTF_8)) {
+            List<Entry> list = GSON.fromJson(br, LIST_TYPE);
+            return (list != null) ? list : new ArrayList<>();
+        }
+    }
+
+    /**
+     * 旧形式 { "inmoney":[...], "outmoney":[...] } が来ても受け入れ、
+     * 配列1本にマイグレーションして上書きする。
+     */
+    private static List<Entry> readAllWithMigration() throws IOException {
+        if (!Files.exists(DATA_PATH)) return new ArrayList<>();
+
+        try (BufferedReader br = Files.newBufferedReader(DATA_PATH, StandardCharsets.UTF_8)) {
+            JsonElement root = JsonParser.parseReader(br);
+
+            // すでに配列1本ならそのまま
+            if (root.isJsonArray()) {
+                return GSON.fromJson(root, LIST_TYPE);
+            }
+
+            // オブジェクト形式（旧形式）ならマージして変換
+            if (root.isJsonObject()) {
+                JsonObject obj = root.getAsJsonObject();
+                List<Entry> merged = new ArrayList<>();
+
+                if (obj.has("inmoney") && obj.get("inmoney").isJsonArray()) {
+                    for (JsonElement el : obj.getAsJsonArray("inmoney")) {
+                        Entry en = GSON.fromJson(el, Entry.class);
+                        if (en != null) {
+                            en.amount = Math.abs(en.amount); // 収入はプラス
+                            merged.add(en);
+                        }
+                    }
+                }
+                if (obj.has("outmoney") && obj.get("outmoney").isJsonArray()) {
+                    for (JsonElement el : obj.getAsJsonArray("outmoney")) {
+                        Entry en = GSON.fromJson(el, Entry.class);
+                        if (en != null) {
+                            en.amount = -Math.abs(en.amount); // 支出はマイナス
+                            merged.add(en);
+                        }
+                    }
+                }
+
+                // 配列1本で上書き保存（次回以降はこの形式で読める）
+                writeAll(merged);
+                return merged;
+            }
+
+            // それ以外の形式は空扱い
+            return new ArrayList<>();
+        }
+    }
+
+    private static void writeAll(List<Entry> entries) throws IOException {
+        try (BufferedWriter bw = Files.newBufferedWriter(DATA_PATH, StandardCharsets.UTF_8)) {
+            GSON.toJson(entries, bw);
+        }
+    }
+
+    // === 小物 ===============================================================
+
+    private static String must(String s, String msg) {
+        String v = (s == null) ? "" : s.trim();
+        if (v.isEmpty()) throw new IllegalArgumentException(msg);
+        return v;
+    }
+
+    private static long parseAmount(String s) {
+        return Long.parseLong(s.trim());
+    }
+
+    private static void showError(String message) {
+        JOptionPane.showMessageDialog(null, message, "エラー", JOptionPane.ERROR_MESSAGE);
+    }
+}
